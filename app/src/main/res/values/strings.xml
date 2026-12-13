@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Cheguei</string>
+    <string name="channel_arrival_alerts_name">Alertas de Chegada</string>
+    <string name="channel_arrival_alerts_desc">Notificações de alta prioridade quando um contato chega ao destino</string>
+    <string name="channel_tracking_name">Monitoramento de Trajeto</string>
+    <string name="channel_tracking_desc">Exibe o status do seu deslocamento ativo até o local designado</string>
+</resources>

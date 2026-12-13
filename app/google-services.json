@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "924032070762",
+    "project_id": "app-cheguei-android",
+    "storage_bucket": "app-cheguei-android.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:924032070762:android:759a44504f32f95b76c613",
+        "android_client_info": {
+          "package_name": "br.com.bfproducoes.cheguei"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDyxpLx3FY_cEds6vIfwoetOT8cXU2JgdE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

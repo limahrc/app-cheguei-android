@@ -1,0 +1,320 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Cheguei (br.com.bfproducoes.cheguei)
+// ===============================================================
+//
+// This security rules file enforces the following data structures:
+//
+// 1. Collection: users/{userId}
+//    Document ID: Firebase Auth UID (userId)
+//    Note: Readable by authenticated users so ContactsRepository can
+//    resolve contacts via `.whereEqualTo("emailLowercase", target).limit(1)`.
+//    Cloud Functions reads `fcmToken` via Admin SDK. Writes use
+//    `SetOptions.merge()` from `saveUserProfile` and `syncFcmToken`.
+//    Fields:
+//      - uid: string (optional on initial token-only merge; when present,
+//             must equal userId and is immutable once set)
+//      - displayName: string (required for full profile, 1..80 chars)
+//      - email: string (required for full profile, 3..150 chars, valid email)
+//      - emailLowercase: string (required for full profile, 3..150 chars,
+//             must equal email.lower() and match auth token email)
+//      - fcmToken: string (optional, 0..4096 chars)
+//      - updatedAtMillis: number (required on every write, epoch millis >= 0)
+//
+// 2. Subcollection: users/{userId}/contacts/{contactId}
+//    Document ID: Contact's Firebase Auth UID (contactId, must != userId)
+//    Fields:
+//      - uid: string (required, immutable, must equal contactId, 1..128 chars)
+//      - displayName: string (required, 1..150 chars)
+//      - email: string (required, 3..150 chars, valid email)
+//      - addedAtMillis: number (required, epoch millis >= 0)
+//
+// 3. Collection: trips/{tripId}
+//    Document ID: Auto-generated Firestore document ID (tripId)
+//    Fields:
+//      - id: string (required, immutable, must equal tripId, 1..128 chars)
+//      - travelerUid: string (required, immutable, must equal creator's auth.uid)
+//      - travelerName: string (required, 1..100 chars)
+//      - recipientUids: list<string> (required, 0..20 items, each 1..128 chars)
+//      - destinationName: string (required, 1..250 chars)
+//      - destinationLat: number (required, -90..90)
+//      - destinationLng: number (required, -180..180)
+//      - radiusMeters: number (required, > 0 and <= 5000)
+//      - status: string (required, enum ['EN_ROUTE', 'ARRIVED', 'CANCELLED'];
+//             must be 'EN_ROUTE' on create; terminal states cannot reopen)
+//      - createdAtMillis: number (required, immutable, epoch millis >= 0)
+//      - arrivedAtMillis: number or null (optional; required number >= 0 when
+//             status == 'ARRIVED')
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEpochMillis(value) {
+      return value is number && value >= 0 && value <= 9999999999999;
+    }
+
+    function isValidEmailFormat(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 150 &&
+        email.matches('^[^@\\s]+@[^@\\s]+$');
+    }
+
+    function matchesAuthEmail(emailLower) {
+      return !('email' in request.auth.token) ||
+        request.auth.token.email == null ||
+        (request.auth.token.email is string && emailLower == request.auth.token.email.lower());
+    }
+
+    function uidNotModified() {
+      return !('uid' in resource.data) ||
+        ('uid' in request.resource.data && request.resource.data.uid == resource.data.uid);
+    }
+
+    function userProfileFieldsPreserved() {
+      return !('email' in resource.data) ||
+        request.resource.data.keys().hasAll(['uid', 'displayName', 'email', 'emailLowercase']);
+    }
+
+    function isValidUidAt(list, idx) {
+      return list.size() <= idx ||
+        (list[idx] is string && list[idx].size() >= 1 && list[idx].size() <= 128);
+    }
+
+    function isValidRecipientUidList(list) {
+      return list is list &&
+        list.size() <= 20 &&
+        isValidUidAt(list, 0) && isValidUidAt(list, 1) &&
+        isValidUidAt(list, 2) && isValidUidAt(list, 3) &&
+        isValidUidAt(list, 4) && isValidUidAt(list, 5) &&
+        isValidUidAt(list, 6) && isValidUidAt(list, 7) &&
+        isValidUidAt(list, 8) && isValidUidAt(list, 9) &&
+        isValidUidAt(list, 10) && isValidUidAt(list, 11) &&
+        isValidUidAt(list, 12) && isValidUidAt(list, 13) &&
+        isValidUidAt(list, 14) && isValidUidAt(list, 15) &&
+        isValidUidAt(list, 16) && isValidUidAt(list, 17) &&
+        isValidUidAt(list, 18) && isValidUidAt(list, 19);
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidFcmTokenField(data) {
+      return !('fcmToken' in data) ||
+        (data.fcmToken is string && data.fcmToken.size() >= 0 && data.fcmToken.size() <= 4096);
+    }
+
+    function isValidUserProfileFields(data, userId) {
+      return hasRequiredFields(['uid', 'displayName', 'email', 'emailLowercase', 'updatedAtMillis']) &&
+        data.uid is string && data.uid == userId &&
+        data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        isValidEmailFormat(data.email) &&
+        data.emailLowercase is string &&
+        data.emailLowercase.size() >= 3 && data.emailLowercase.size() <= 150 &&
+        data.emailLowercase == data.email.lower() &&
+        matchesAuthEmail(data.emailLowercase);
+    }
+
+    function isValidTokenOnlyUserFields(data) {
+      return data.keys().hasOnly(['fcmToken', 'updatedAtMillis']) &&
+        hasRequiredFields(['fcmToken', 'updatedAtMillis']);
+    }
+
+    function isValidUser(data, userId) {
+      return hasOnlyAllowedFields([
+          'uid',
+          'displayName',
+          'email',
+          'emailLowercase',
+          'fcmToken',
+          'updatedAtMillis'
+        ]) &&
+        'updatedAtMillis' in data &&
+        isValidEpochMillis(data.updatedAtMillis) &&
+        isValidFcmTokenField(data) &&
+        (isValidUserProfileFields(data, userId) || isValidTokenOnlyUserFields(data));
+    }
+
+    function isValidContact(data, userId, contactId) {
+      return contactId != userId &&
+        hasOnlyAllowedFields(['uid', 'displayName', 'email', 'addedAtMillis']) &&
+        hasRequiredFields(['uid', 'displayName', 'email', 'addedAtMillis']) &&
+        data.uid is string &&
+        data.uid == contactId &&
+        data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 && data.displayName.size() <= 150 &&
+        isValidEmailFormat(data.email) &&
+        isValidEpochMillis(data.addedAtMillis);
+    }
+
+    function isValidArrivedAtField(data) {
+      return (
+          !('arrivedAtMillis' in data) ||
+          data.arrivedAtMillis == null ||
+          isValidEpochMillis(data.arrivedAtMillis)
+        ) &&
+        (
+          data.status != 'ARRIVED' ||
+          ('arrivedAtMillis' in data && isValidEpochMillis(data.arrivedAtMillis))
+        );
+    }
+
+    function isValidTrip(data, tripId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'travelerUid',
+          'travelerName',
+          'recipientUids',
+          'destinationName',
+          'destinationLat',
+          'destinationLng',
+          'radiusMeters',
+          'status',
+          'createdAtMillis',
+          'arrivedAtMillis'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'travelerUid',
+          'travelerName',
+          'recipientUids',
+          'destinationName',
+          'destinationLat',
+          'destinationLng',
+          'radiusMeters',
+          'status',
+          'createdAtMillis'
+        ]) &&
+        data.id is string &&
+        data.id == tripId &&
+        data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.travelerUid is string &&
+        data.travelerUid.size() >= 1 && data.travelerUid.size() <= 128 &&
+        data.travelerName is string &&
+        data.travelerName.size() >= 1 && data.travelerName.size() <= 100 &&
+        isValidRecipientUidList(data.recipientUids) &&
+        data.destinationName is string &&
+        data.destinationName.size() >= 1 && data.destinationName.size() <= 250 &&
+        data.destinationLat is number &&
+        data.destinationLat >= -90 && data.destinationLat <= 90 &&
+        data.destinationLng is number &&
+        data.destinationLng >= -180 && data.destinationLng <= 180 &&
+        data.radiusMeters is number &&
+        data.radiusMeters > 0 && data.radiusMeters <= 5000 &&
+        data.status is string &&
+        data.status in ['EN_ROUTE', 'ARRIVED', 'CANCELLED'] &&
+        isValidEpochMillis(data.createdAtMillis) &&
+        isValidArrivedAtField(data);
+    }
+
+    function isValidTripStatusTransition() {
+      let prevStatus = resource.data.status;
+      let nextStatus = request.resource.data.status;
+      return (prevStatus == 'EN_ROUTE' && nextStatus in ['EN_ROUTE', 'ARRIVED', 'CANCELLED']) ||
+        (prevStatus == 'ARRIVED' && nextStatus == 'ARRIVED') ||
+        (prevStatus == 'CANCELLED' && nextStatus == 'CANCELLED');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // Authenticated read required for ContactsRepository email lookup on `emailLowercase`
+      allow read: if isAuthenticated();
+
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data, userId);
+
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data, userId) &&
+        uidNotModified() &&
+        userProfileFieldsPreserved();
+
+      allow delete: if false;
+
+      match /contacts/{contactId} {
+        allow read: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidContact(request.resource.data, userId, contactId);
+
+        allow update: if isOwner(userId) &&
+          isValidContact(request.resource.data, userId, contactId) &&
+          areImmutableFieldsUnchanged(['uid']);
+
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /trips/{tripId} {
+      allow read: if isAuthenticated() && (
+        resource.data.travelerUid == request.auth.uid ||
+        request.auth.uid in resource.data.recipientUids
+      );
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.travelerUid == request.auth.uid &&
+        request.resource.data.status == 'EN_ROUTE' &&
+        isValidTrip(request.resource.data, tripId);
+
+      allow update: if isAuthenticated() &&
+        resource.data.travelerUid == request.auth.uid &&
+        isValidTrip(request.resource.data, tripId) &&
+        areImmutableFieldsUnchanged(['id', 'travelerUid', 'createdAtMillis']) &&
+        isValidTripStatusTransition() &&
+        (
+          resource.data.status == 'EN_ROUTE' ||
+          areImmutableFieldsUnchanged([
+            'id',
+            'travelerUid',
+            'travelerName',
+            'recipientUids',
+            'destinationName',
+            'destinationLat',
+            'destinationLng',
+            'radiusMeters',
+            'createdAtMillis'
+          ])
+        );
+
+      allow delete: if false;
+    }
+
+    // Explicit default deny for all other collections and paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
