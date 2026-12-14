@@ -1,9 +1,11 @@
 package br.com.bfproducoes.cheguei.data.repository
 
 import android.content.Context
+import br.com.bfproducoes.cheguei.data.location.ArrivalDetectionEvaluator
 import br.com.bfproducoes.cheguei.data.push.PushRelayClient
 import br.com.bfproducoes.cheguei.domain.model.ArrivalTrip
 import br.com.bfproducoes.cheguei.domain.model.Contact
+import br.com.bfproducoes.cheguei.domain.model.SavedDestination
 import br.com.bfproducoes.cheguei.domain.model.TripStatus
 import br.com.bfproducoes.cheguei.domain.model.UserProfile
 import com.google.firebase.FirebaseApp
@@ -18,8 +20,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.nio.charset.StandardCharsets
+import java.util.Base64
 import java.util.UUID
 
 class FirebaseConnectionStatus(context: Context) {
@@ -513,5 +520,455 @@ class TripRepository(
             createdAtMillis = (data["createdAtMillis"] as? Number)?.toLong() ?: 0L,
             arrivedAtMillis = (data["arrivedAtMillis"] as? Number)?.toLong()
         )
+    }
+}
+
+object SavedDestinationsCodec {
+    private const val MATCH_DISTANCE_METERS = 30.0
+
+    private fun b64Encode(text: String): String {
+        return Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString(text.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun b64Decode(encoded: String): String {
+        return String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8)
+    }
+
+    fun encodeList(items: List<SavedDestination>): String {
+        return items.joinToString("\n") { item ->
+            val recipientsEncoded = item.defaultRecipientUids
+                .filter { it.isNotBlank() }
+                .take(20)
+                .joinToString(",") { b64Encode(it) }
+            listOf(
+                b64Encode(item.id),
+                b64Encode(item.name),
+                item.latitude.toString(),
+                item.longitude.toString(),
+                item.radiusMeters.toString(),
+                recipientsEncoded,
+                item.updatedAtMillis.toString()
+            ).joinToString("\t")
+        }
+    }
+
+    fun decodeList(raw: String?): List<SavedDestination> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.lineSequence()
+            .filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                runCatching {
+                    val parts = line.split("\t")
+                    if (parts.size < 7) return@runCatching null
+                    val id = b64Decode(parts[0])
+                    val name = b64Decode(parts[1])
+                    if (id.isBlank() || name.isBlank()) return@runCatching null
+                    val lat = parts[2].toDouble()
+                    val lng = parts[3].toDouble()
+                    val radius = parts[4].toFloat()
+                    val recipients = if (parts[5].isBlank()) {
+                        emptyList()
+                    } else {
+                        parts[5].split(",").mapNotNull { token ->
+                            b64Decode(token).takeIf { it.isNotBlank() }
+                        }
+                    }
+                    val updatedAt = parts[6].toLong()
+                    SavedDestination(
+                        id = id,
+                        name = name,
+                        latitude = lat,
+                        longitude = lng,
+                        radiusMeters = radius,
+                        defaultRecipientUids = recipients,
+                        updatedAtMillis = updatedAt
+                    )
+                }.getOrNull()
+            }
+            .sortedByDescending { it.updatedAtMillis }
+            .toList()
+    }
+
+    fun findMatchingByNameOrId(
+        existing: List<SavedDestination>,
+        explicitId: String?,
+        name: String
+    ): SavedDestination? {
+        if (!explicitId.isNullOrBlank()) {
+            existing.firstOrNull { it.id == explicitId }?.let { return it }
+        }
+        val normalized = name.trim().lowercase()
+        if (normalized.isBlank()) return null
+        return existing.firstOrNull { it.name.trim().lowercase() == normalized }
+    }
+
+    fun isSamePlaceSaved(
+        existing: List<SavedDestination>,
+        name: String,
+        lat: Double,
+        lng: Double
+    ): SavedDestination? {
+        val cleanName = name.trim().lowercase()
+        if (cleanName.isBlank()) return null
+        return existing.firstOrNull { saved ->
+            saved.name.trim().lowercase() == cleanName &&
+                ArrivalDetectionEvaluator.haversineMeters(
+                    saved.latitude,
+                    saved.longitude,
+                    lat,
+                    lng
+                ) <= MATCH_DISTANCE_METERS
+        }
+    }
+
+    fun validateAndPrepareUpsert(
+        existing: List<SavedDestination>,
+        candidate: SavedDestination,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Pair<List<SavedDestination>, SavedDestination> {
+        val cleanName = candidate.name.trim().take(250)
+        require(cleanName.isNotBlank()) { "Informe um nome para salvar o destino (ex: Casa, Trabalho)." }
+        require(candidate.latitude in -90.0..90.0 && candidate.longitude in -180.0..180.0) {
+            "Coordenadas do destino inválidas."
+        }
+        val validRadius = candidate.radiusMeters.coerceIn(20f, 5000f)
+        val cleanRecipients = candidate.defaultRecipientUids
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.length <= 128 }
+            .distinct()
+            .take(20)
+
+        val matched = findMatchingByNameOrId(existing, candidate.id, cleanName)
+        val resolvedId = matched?.id
+            ?: candidate.id.trim().takeIf { it.isNotBlank() }
+            ?: "dest-${UUID.randomUUID()}"
+
+        val finalItem = SavedDestination(
+            id = resolvedId,
+            name = cleanName,
+            latitude = candidate.latitude,
+            longitude = candidate.longitude,
+            radiusMeters = validRadius,
+            defaultRecipientUids = if (cleanRecipients.isNotEmpty()) {
+                cleanRecipients
+            } else {
+                matched?.defaultRecipientUids.orEmpty()
+            },
+            updatedAtMillis = nowMillis
+        )
+
+        val updatedList = (existing.filterNot { it.id == resolvedId } + finalItem)
+            .sortedByDescending { it.updatedAtMillis }
+
+        return updatedList to finalItem
+    }
+
+    fun mergeLocalAndRemote(
+        local: List<SavedDestination>,
+        remote: List<SavedDestination>,
+        deletedIds: Set<String> = emptySet()
+    ): List<SavedDestination> {
+        if (remote.isEmpty()) {
+            return local
+                .filterNot { it.id in deletedIds }
+                .sortedByDescending { it.updatedAtMillis }
+        }
+        val combinedById = linkedMapOf<String, SavedDestination>()
+        (local + remote)
+            .filterNot { it.id in deletedIds }
+            .forEach { item ->
+                val current = combinedById[item.id]
+                if (current == null || item.updatedAtMillis >= current.updatedAtMillis) {
+                    combinedById[item.id] = item
+                }
+            }
+
+        // Deduplicate by normalized name keeping the most recently updated entry
+        val deduplicatedByName = linkedMapOf<String, SavedDestination>()
+        combinedById.values
+            .sortedByDescending { it.updatedAtMillis }
+            .forEach { item ->
+                val key = item.name.trim().lowercase()
+                if (key.isNotBlank() && key !in deduplicatedByName) {
+                    deduplicatedByName[key] = item
+                }
+            }
+
+        return deduplicatedByName.values.sortedByDescending { it.updatedAtMillis }
+    }
+
+    data class QuickTripShortcut(
+        val destination: SavedDestination,
+        val recipientUids: List<String>,
+        val recipientSummary: String
+    )
+
+    fun buildHomeQuickShortcuts(
+        savedDestinations: List<SavedDestination>,
+        contacts: List<Contact>,
+        recentOutgoingTrips: List<ArrivalTrip> = emptyList(),
+        maxShortcuts: Int = 2
+    ): List<QuickTripShortcut> {
+        if (savedDestinations.isEmpty() || maxShortcuts <= 0) return emptyList()
+
+        val contactsByUid = contacts.associateBy { it.uid }
+        val sortedSaved = savedDestinations.sortedByDescending { it.updatedAtMillis }
+
+        val mapped = sortedSaved.map { dest ->
+            val directUids = if (contactsByUid.isNotEmpty()) {
+                dest.defaultRecipientUids.filter { it in contactsByUid }
+            } else {
+                dest.defaultRecipientUids.filter { it.isNotBlank() }
+            }
+
+            val fallbackFromHistory = if (directUids.isEmpty()) {
+                val matchingTrip = recentOutgoingTrips.firstOrNull { trip ->
+                    isSamePlaceSaved(listOf(dest), trip.destinationName, trip.destinationLat, trip.destinationLng) != null ||
+                        trip.destinationName.trim().equals(dest.name.trim(), ignoreCase = true)
+                }
+                val historyUids = matchingTrip?.recipientUids.orEmpty()
+                if (contactsByUid.isNotEmpty()) {
+                    historyUids.filter { it in contactsByUid }
+                } else {
+                    historyUids.filter { it.isNotBlank() }
+                }
+            } else {
+                emptyList()
+            }
+
+            val resolvedUids = when {
+                directUids.isNotEmpty() -> directUids
+                fallbackFromHistory.isNotEmpty() -> fallbackFromHistory
+                contacts.size == 1 -> listOf(contacts.first().uid)
+                else -> emptyList()
+            }
+
+            val summary = if (resolvedUids.isEmpty()) {
+                "Toque para selecionar contato"
+            } else {
+                val names = resolvedUids.mapNotNull { contactsByUid[it]?.displayName }
+                when {
+                    names.isEmpty() -> "${resolvedUids.size} contato(s)"
+                    names.size <= 2 -> names.joinToString(", ")
+                    else -> "${names.first()} +${names.size - 1}"
+                }
+            }
+
+            QuickTripShortcut(
+                destination = dest,
+                recipientUids = resolvedUids,
+                recipientSummary = summary
+            )
+        }
+
+        val readyWithContacts = mapped.filter { it.recipientUids.isNotEmpty() }
+        val withoutContacts = mapped.filter { it.recipientUids.isEmpty() }
+        return (readyWithContacts + withoutContacts).take(maxShortcuts)
+    }
+}
+
+class SavedDestinationsRepository(
+    context: Context,
+    private val connectionStatus: FirebaseConnectionStatus
+) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val firestore: FirebaseFirestore?
+        get() = if (connectionStatus.isFirebaseConfigured) FirebaseFirestore.getInstance() else null
+
+    private val cacheByOwnerFlow = MutableStateFlow<Map<String, List<SavedDestination>>>(emptyMap())
+
+    @Synchronized
+    private fun loadDeletedIds(ownerUid: String): Set<String> {
+        if (ownerUid.isBlank()) return emptySet()
+        return prefs.getStringSet(deletedPrefKey(ownerUid), emptySet()).orEmpty().toSet()
+    }
+
+    @Synchronized
+    private fun markDeletedId(ownerUid: String, destinationId: String, deleted: Boolean) {
+        if (ownerUid.isBlank() || destinationId.isBlank()) return
+        val current = loadDeletedIds(ownerUid)
+        val next = if (deleted) current + destinationId else current - destinationId
+        prefs.edit().putStringSet(deletedPrefKey(ownerUid), next).commit()
+    }
+
+    @Synchronized
+    private fun loadLocalList(ownerUid: String): List<SavedDestination> {
+        if (ownerUid.isBlank()) return emptyList()
+        val cached = cacheByOwnerFlow.value[ownerUid]
+        if (cached != null) return cached
+        val raw = prefs.getString(prefKey(ownerUid), null)
+        val deletedIds = loadDeletedIds(ownerUid)
+        val decoded = SavedDestinationsCodec.decodeList(raw)
+            .filterNot { it.id in deletedIds }
+        cacheByOwnerFlow.value = cacheByOwnerFlow.value + (ownerUid to decoded)
+        return decoded
+    }
+
+    @Synchronized
+    private fun persistLocalList(ownerUid: String, list: List<SavedDestination>) {
+        if (ownerUid.isBlank()) return
+        val sorted = list.sortedByDescending { it.updatedAtMillis }
+        prefs.edit()
+            .putString(prefKey(ownerUid), SavedDestinationsCodec.encodeList(sorted))
+            .commit()
+        cacheByOwnerFlow.value = cacheByOwnerFlow.value + (ownerUid to sorted)
+    }
+
+    fun observeSavedDestinations(ownerUid: String): Flow<List<SavedDestination>> {
+        if (ownerUid.isBlank()) {
+            return MutableStateFlow(emptyList())
+        }
+        loadLocalList(ownerUid)
+
+        return channelFlow {
+            // Emite imediatamente a lista local e qualquer atualização subsequente em tempo real
+            val localCollectorJob = launch {
+                cacheByOwnerFlow
+                    .map { map -> map[ownerUid].orEmpty() }
+                    .distinctUntilChanged()
+                    .collect { items -> send(items) }
+            }
+
+            // Sincronização oportunista com o Firestore (não bloqueia nem apaga dados locais se offline ou sem regras remotas publicadas)
+            val registration = if (connectionStatus.isFirebaseConfigured) {
+                runCatching {
+                    firestore?.collection("users")
+                        ?.document(ownerUid)
+                        ?.collection(SUBCOLLECTION_NAME)
+                        ?.addSnapshotListener { snapshot, error ->
+                            if (error != null || snapshot == null) {
+                                return@addSnapshotListener
+                            }
+                            val deletedIds = loadDeletedIds(ownerUid)
+                            val remoteList = snapshot.documents
+                                .mapNotNull { doc -> docToSavedDestination(doc.id, doc.data) }
+                            val localList = loadLocalList(ownerUid)
+                            val merged = SavedDestinationsCodec.mergeLocalAndRemote(
+                                local = localList,
+                                remote = remoteList,
+                                deletedIds = deletedIds
+                            )
+                            if (merged != localList) {
+                                persistLocalList(ownerUid, merged)
+                            }
+                        }
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            awaitClose {
+                registration?.remove()
+                localCollectorJob.cancel()
+            }
+        }
+    }
+
+    suspend fun saveDestination(
+        ownerUid: String,
+        destination: SavedDestination
+    ): Result<SavedDestination> = runCatching {
+        require(ownerUid.isNotBlank()) { "Usuário inválido para salvar destino." }
+
+        val existing = loadLocalList(ownerUid)
+        val candidateWithId = if (
+            connectionStatus.isFirebaseConfigured &&
+            SavedDestinationsCodec.findMatchingByNameOrId(existing, destination.id, destination.name) == null &&
+            destination.id.isBlank()
+        ) {
+            val generatedId = runCatching {
+                firestore?.collection("users")
+                    ?.document(ownerUid)
+                    ?.collection(SUBCOLLECTION_NAME)
+                    ?.document()
+                    ?.id
+            }.getOrNull().orEmpty()
+            if (generatedId.isNotBlank()) destination.copy(id = generatedId) else destination
+        } else {
+            destination
+        }
+
+        val (updatedList, savedItem) = SavedDestinationsCodec.validateAndPrepareUpsert(
+            existing = existing,
+            candidate = candidateWithId
+        )
+
+        // Salva localmente primeiro para disponibilidade imediata na UI e funcionamento offline garantido
+        markDeletedId(ownerUid, savedItem.id, deleted = false)
+        persistLocalList(ownerUid, updatedList)
+
+        if (connectionStatus.isFirebaseConfigured) {
+            val payload = mapOf(
+                "id" to savedItem.id,
+                "name" to savedItem.name,
+                "latitude" to savedItem.latitude,
+                "longitude" to savedItem.longitude,
+                "radiusMeters" to savedItem.radiusMeters.toDouble(),
+                "defaultRecipientUids" to savedItem.defaultRecipientUids,
+                "updatedAtMillis" to savedItem.updatedAtMillis
+            )
+            runCatching {
+                firestore?.collection("users")
+                    ?.document(ownerUid)
+                    ?.collection(SUBCOLLECTION_NAME)
+                    ?.document(savedItem.id)
+                    ?.set(payload)
+                    ?.await()
+            }
+        }
+
+        savedItem
+    }
+
+    suspend fun removeDestination(
+        ownerUid: String,
+        destinationId: String
+    ): Result<Unit> = runCatching {
+        if (ownerUid.isBlank() || destinationId.isBlank()) return@runCatching
+
+        markDeletedId(ownerUid, destinationId, deleted = true)
+        val updated = loadLocalList(ownerUid).filterNot { it.id == destinationId }
+        persistLocalList(ownerUid, updated)
+
+        if (connectionStatus.isFirebaseConfigured) {
+            runCatching {
+                firestore?.collection("users")
+                    ?.document(ownerUid)
+                    ?.collection(SUBCOLLECTION_NAME)
+                    ?.document(destinationId)
+                    ?.delete()
+                    ?.await()
+            }
+        }
+    }
+
+    private fun docToSavedDestination(docId: String, data: Map<String, Any>?): SavedDestination? {
+        if (data == null) return null
+        val name = (data["name"] as? String)?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val recipients = (data["defaultRecipientUids"] as? List<*>)
+            ?.mapNotNull { it as? String }
+            .orEmpty()
+
+        return SavedDestination(
+            id = (data["id"] as? String)?.ifBlank { docId } ?: docId,
+            name = name,
+            latitude = (data["latitude"] as? Number)?.toDouble() ?: 0.0,
+            longitude = (data["longitude"] as? Number)?.toDouble() ?: 0.0,
+            radiusMeters = (data["radiusMeters"] as? Number)?.toFloat() ?: 120f,
+            defaultRecipientUids = recipients,
+            updatedAtMillis = (data["updatedAtMillis"] as? Number)?.toLong() ?: 0L
+        )
+    }
+
+    companion object {
+        private const val PREFS_NAME = "cheguei_saved_destinations"
+        private const val SUBCOLLECTION_NAME = "saved_destinations"
+        private fun prefKey(ownerUid: String): String = "saved_dest_$ownerUid"
+        private fun deletedPrefKey(ownerUid: String): String = "deleted_dest_$ownerUid"
     }
 }

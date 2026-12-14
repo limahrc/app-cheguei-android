@@ -47,6 +47,17 @@ rules_version = '2';
 //      - arrivedAtMillis: number or null (optional; required number >= 0 when
 //             status == 'ARRIVED')
 //
+// 4. Subcollection: users/{userId}/saved_destinations/{destinationId}
+//    Document ID: Saved destination ID (destinationId, 1..128 chars)
+//    Fields:
+//      - id: string (required, immutable, must equal destinationId, 1..128 chars)
+//      - name: string (required, 1..250 chars)
+//      - latitude: number (required, -90..90)
+//      - longitude: number (required, -180..180)
+//      - radiusMeters: number (required, > 0 and <= 5000)
+//      - defaultRecipientUids: list<string> (required, 0..20 items, each 1..128 chars)
+//      - updatedAtMillis: number (required, epoch millis >= 0)
+//
 // ===============================================================
 
 service cloud.firestore {
@@ -178,6 +189,41 @@ service cloud.firestore {
         isValidEpochMillis(data.addedAtMillis);
     }
 
+    function isValidSavedDestination(data, destinationId) {
+      return destinationId.size() >= 1 && destinationId.size() <= 128 &&
+        hasOnlyAllowedFields([
+          'id',
+          'name',
+          'latitude',
+          'longitude',
+          'radiusMeters',
+          'defaultRecipientUids',
+          'updatedAtMillis'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'name',
+          'latitude',
+          'longitude',
+          'radiusMeters',
+          'defaultRecipientUids',
+          'updatedAtMillis'
+        ]) &&
+        data.id is string &&
+        data.id == destinationId &&
+        data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.name is string &&
+        data.name.size() >= 1 && data.name.size() <= 250 &&
+        data.latitude is number &&
+        data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number &&
+        data.longitude >= -180 && data.longitude <= 180 &&
+        data.radiusMeters is number &&
+        data.radiusMeters > 0 && data.radiusMeters <= 5000 &&
+        isValidRecipientUidList(data.defaultRecipientUids) &&
+        isValidEpochMillis(data.updatedAtMillis);
+    }
+
     function isValidArrivedAtField(data) {
       return (
           !('arrivedAtMillis' in data) ||
@@ -273,6 +319,19 @@ service cloud.firestore {
         allow update: if isOwner(userId) &&
           isValidContact(request.resource.data, userId, contactId) &&
           areImmutableFieldsUnchanged(['uid']);
+
+        allow delete: if isOwner(userId);
+      }
+
+      match /saved_destinations/{destinationId} {
+        allow read: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+          isValidSavedDestination(request.resource.data, destinationId);
+
+        allow update: if isOwner(userId) &&
+          isValidSavedDestination(request.resource.data, destinationId) &&
+          areImmutableFieldsUnchanged(['id']);
 
         allow delete: if isOwner(userId);
       }

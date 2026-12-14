@@ -8,6 +8,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,11 +18,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -30,16 +34,19 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -58,7 +66,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import br.com.bfproducoes.cheguei.data.location.ArrivalDetectionEvaluator
 import br.com.bfproducoes.cheguei.data.location.LiveTrackingSnapshot
+import br.com.bfproducoes.cheguei.data.repository.SavedDestinationsCodec
 import br.com.bfproducoes.cheguei.domain.model.ArrivalTrip
+import br.com.bfproducoes.cheguei.domain.model.Contact
+import br.com.bfproducoes.cheguei.domain.model.SavedDestination
 import br.com.bfproducoes.cheguei.domain.model.TripStatus
 import br.com.bfproducoes.cheguei.domain.model.UserProfile
 import br.com.bfproducoes.cheguei.domain.util.TimeFormatter
@@ -70,7 +81,10 @@ private const val RECENT_FEEDBACK_WINDOW_MS = 2L * 60L * 60L * 1_000L // 2 horas
 @Composable
 fun HomeScreen(
     currentUser: UserProfile,
-    contactsCount: Int,
+    contacts: List<Contact>,
+    savedDestinations: List<SavedDestination>,
+    quickStartingDestinationId: String?,
+    quickStartErrorMessage: String?,
     activeTrip: ArrivalTrip?,
     recentOutgoingTrips: List<ArrivalTrip>,
     incomingTrips: List<ArrivalTrip>,
@@ -79,6 +93,8 @@ fun HomeScreen(
     isFirebaseConfigured: Boolean,
     isPushWorkerConfigured: Boolean,
     onNavigateToNewTrip: () -> Unit,
+    onOpenSavedDestination: (SavedDestination) -> Unit,
+    onQuickStartSavedDestination: (SavedDestination, List<String>) -> Unit,
     onNavigateToContacts: () -> Unit,
     onNavigateToHistory: () -> Unit,
     onConfirmArrivalNow: (ArrivalTrip) -> Unit,
@@ -92,14 +108,15 @@ fun HomeScreen(
         mutableStateOf(NotificationHelper.hasNotificationPermission(context))
     }
     var hasLocationPerm by remember {
-        mutableStateOf(hasFineLocationPermission(context))
+        mutableStateOf(hasAnyLocationPermission(context))
     }
+    var pendingQuickStartAfterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasNotificationPerm = NotificationHelper.hasNotificationPermission(context)
-                hasLocationPerm = hasFineLocationPermission(context)
+                hasLocationPerm = hasAnyLocationPermission(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -115,8 +132,24 @@ fun HomeScreen(
     val locationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
-        hasLocationPerm = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            hasAnyLocationPermission(context)
+        hasLocationPerm = granted
+        if (granted) {
+            pendingQuickStartAfterPermission?.invoke()
+        }
+        pendingQuickStartAfterPermission = null
+    }
+
+    // Os 2 últimos trajetos salvos prontos para iniciar com 1 clique
+    val quickShortcuts = remember(savedDestinations, contacts, recentOutgoingTrips) {
+        SavedDestinationsCodec.buildHomeQuickShortcuts(
+            savedDestinations = savedDestinations,
+            contacts = contacts,
+            recentOutgoingTrips = recentOutgoingTrips,
+            maxShortcuts = 2
+        )
     }
 
     val now = System.currentTimeMillis()
@@ -422,6 +455,168 @@ fun HomeScreen(
             }
         }
 
+        // Atalhos Rápidos — Os 2 últimos trajetos salvos (1 toque para iniciar direto)
+        if (quickShortcuts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Atalhos de Trajeto Rápido",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Toque para iniciar imediatamente com destino e contato selecionados",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                quickShortcuts.forEach { shortcut ->
+                    val dest = shortcut.destination
+                    val isStartingThis = quickStartingDestinationId == dest.id
+                    val isAlreadyActive = activeTrip != null &&
+                        SavedDestinationsCodec.isSamePlaceSaved(
+                            existing = listOf(dest),
+                            name = activeTrip.destinationName,
+                            lat = activeTrip.destinationLat,
+                            lng = activeTrip.destinationLng
+                        ) != null &&
+                        activeTrip.recipientUids.toSet() == shortcut.recipientUids.toSet()
+
+                    OutlinedCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                enabled = quickStartingDestinationId == null && !isAlreadyActive
+                            ) {
+                                if (shortcut.recipientUids.isEmpty()) {
+                                    onOpenSavedDestination(dest)
+                                } else if (hasLocationPerm) {
+                                    onQuickStartSavedDestination(dest, shortcut.recipientUids)
+                                } else {
+                                    pendingQuickStartAfterPermission = {
+                                        onQuickStartSavedDestination(dest, shortcut.recipientUids)
+                                    }
+                                    locationPermLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                            Manifest.permission.ACCESS_COARSE_LOCATION
+                                        )
+                                    )
+                                }
+                            },
+                        border = BorderStroke(
+                            width = 1.5.dp,
+                            color = if (isAlreadyActive) {
+                                MaterialTheme.colorScheme.outlineVariant
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                            }
+                        ),
+                        colors = CardDefaults.outlinedCardColors(
+                            containerColor = if (isAlreadyActive) {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                            }
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isAlreadyActive) {
+                                    Icons.Default.GpsFixed
+                                } else {
+                                    Icons.Default.Navigation
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = dest.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (isAlreadyActive) {
+                                        "Em monitoramento agora • ${shortcut.recipientSummary}"
+                                    } else if (shortcut.recipientUids.isEmpty()) {
+                                        "Raio ${dest.radiusMeters.roundToInt()} m • ${shortcut.recipientSummary}"
+                                    } else {
+                                        "Avisar: ${shortcut.recipientSummary} • Raio ${dest.radiusMeters.roundToInt()} m"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (isStartingThis) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.5.dp
+                                )
+                            } else if (!isAlreadyActive) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.primary
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = if (shortcut.recipientUids.isEmpty()) "Abrir" else "Iniciar",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (quickStartErrorMessage != null) {
+                    Text(
+                        text = quickStartErrorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+
         Button(
             onClick = onNavigateToNewTrip,
             modifier = Modifier.fillMaxWidth()
@@ -441,7 +636,7 @@ fun HomeScreen(
             ) {
                 Icon(Icons.Default.People, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Contatos ($contactsCount)")
+                Text("Contatos (${contacts.size})")
             }
 
             OutlinedButton(
@@ -586,9 +781,13 @@ private fun StatusRow(label: String, isOk: Boolean) {
     }
 }
 
-private fun hasFineLocationPermission(context: Context): Boolean {
+private fun hasAnyLocationPermission(context: Context): Boolean {
     return ContextCompat.checkSelfPermission(
         context,
         Manifest.permission.ACCESS_FINE_LOCATION
-    ) == PackageManager.PERMISSION_GRANTED
+    ) == PackageManager.PERMISSION_GRANTED ||
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
 }

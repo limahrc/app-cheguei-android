@@ -35,3 +35,13 @@ data class ArrivalTrip(
     val createdAtMillis: Long = System.currentTimeMillis(),
     val arrivedAtMillis: Long? = null
 )
+
+data class SavedDestination(
+    val id: String = "",
+    val name: String = "",
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val radiusMeters: Float = 120f,
+    val defaultRecipientUids: List<String> = emptyList(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
